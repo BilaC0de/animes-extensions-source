@@ -6,13 +6,13 @@ plugins {
 
 yuzono {
     name = "Anime-Sama"
-    versionCode = 35
+    versionCode = 36
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
     source {
         lang = "fr"
-        baseUrl = "https://anime-sama.to"
+        baseUrl = "https://anime-sama.tv"
     }
 
     deeplink {
