@@ -69,6 +69,9 @@ jobs:
           echo "SKIP_BUILD=$skip_build" >> $GITHUB_OUTPUT
           echo "Commit $HEAD_SHA -> SKIP_BUMP=$skip_bump SKIP_BUILD=$skip_build"
 
+      - name: Test version bump logic
+        run: python -m unittest discover -s .github/scripts/tests
+
       - name: Find lib changes
         id: modified-libs
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96 # v47.0.6
@@ -81,7 +84,7 @@ jobs:
       - name: Bump extensions that use a modified lib
         if: steps.modified-libs.outputs.any_changed == 'true' && steps.set-env.outputs.SKIP_BUMP != 'true'
         env:
-          CHECK_EXISTING_VERSIONS: "true"
+          VERSION_BASE_REF: ${{ github.event.pull_request.base.sha }}
         run: |
           chmod +x ./.github/scripts/bump-versions.py
           ./.github/scripts/bump-versions.py --modify-only ${{ steps.modified-libs.outputs.all_changed_files }}
@@ -126,7 +129,7 @@ jobs:
         if: needs.prepare.outputs.bumpVersions == 'true'
         env:
           MODIFIED_LIBS: ${{ needs.prepare.outputs.modifiedLibs }}
-          CHECK_EXISTING_VERSIONS: "true"
+          VERSION_BASE_REF: ${{ github.event.pull_request.base.sha }}
         run: |
           read -r -a files <<< "$MODIFIED_LIBS"
           python ./.github/scripts/bump-versions.py --modify-only "${files[@]}"

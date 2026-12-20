@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from functools import cache
 import itertools
 from pathlib import Path
 import os
@@ -10,10 +11,14 @@ import sys
 from collections import deque # Add this import
 
 VERSION_REGEX = re.compile(r"\b(versionCode =|baseVersionCode =) (\d+)")
+THEME_REGEX = re.compile(r'\btheme\s*=\s*"([^"]+)"')
 BUMPED_FILES: list[Path] = []
 
 def has_match(query: str, file: Path) -> tuple[Path, bool]:
-    return (file, query in file.read_text())
+    content = file.read_text(encoding="utf-8")
+    if query.startswith(":lib:"):
+        query = f'"{query}"'
+    return (file, query in content)
 
 def find_libs_with_match(query: str, lib_name_regex: re.Pattern) -> list[str]:
     files = Path("lib").glob("*/build.gradle.kts")
@@ -24,7 +29,7 @@ def find_libs_with_match(query: str, lib_name_regex: re.Pattern) -> list[str]:
         results = map(Future.result, as_completed(futures))
         lib_path_list = [path for path, result in results if result]
         # Use the passed lib_name_regex
-        return [match.group(1) for match in filter(None, (lib_name_regex.search(str(lib_path_obj)) for lib_path_obj in lib_path_list))]
+        return [match.group(1) for match in filter(None, (lib_name_regex.search(lib_path_obj.as_posix()) for lib_path_obj in lib_path_list))]
 
 def find_files_with_match(query: str, include_multisrc: bool = True) -> list[Path]:
     files = Path("src").glob("*/*/build.gradle.kts")
@@ -45,29 +50,43 @@ def replace_version(match: re.Match) -> str:
     print(f"{version} -> {version + 1}")
     return f"{match[1]} {version + 1}"
 
+@cache
+def version_base_tree() -> str | None:
+    ref = os.getenv("VERSION_BASE_REF")
+    if not ref:
+        return None
+    return subprocess.check_output(
+        ["git", "rev-parse", "--verify", f"{ref}^{{tree}}"],
+        text=True,
+    ).strip()
+
 def bump_version(file: Path):
-    if os.getenv("CHECK_EXISTING_VERSIONS") == "true":
+    if base_tree := version_base_tree():
         previous = subprocess.run(
-            ["git", "show", f"HEAD^1:{file.as_posix()}"],
-            capture_output=True, text=True, check=False,
+            ["git", "show", f"{base_tree}:{file.as_posix()}"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
         )
         if previous.returncode != 0:
-            subprocess.run(
-                ["git", "rev-parse", "--verify", "HEAD^1"],
-                capture_output=True, text=True, check=True,
-            )
             print(f"        {file}: new file, keeping its version")
             return
+        current_content = file.read_text(encoding="utf-8")
         old_version = VERSION_REGEX.search(previous.stdout)
-        current_version = VERSION_REGEX.search(file.read_text())
-        if old_version and current_version:
-            if int(current_version[2]) > int(old_version[2]):
-                print(f"        {file}: version already increased")
-                return
-            if int(current_version[2]) < int(old_version[2]):
-                raise ValueError(f"{file}: version decreased compared with the first parent")
+        current_version = VERSION_REGEX.search(current_content)
+        if not old_version or not current_version:
+            raise ValueError(f"{file}: cannot compare version codes")
+        if file.parts[0] == "src":
+            old_code = effective_version(previous.stdout, base_tree)
+            current_code = effective_version(current_content)
+        else:
+            old_code = int(old_version[2])
+            current_code = int(current_version[2])
+        if current_code > old_code:
+            print(f"        {file}: version already increased")
+            return
+        if current_code < old_code:
+            raise ValueError(f"{file}: version decreased compared with the base")
     BUMPED_FILES.append(file)
-    with file.open("r+") as f:
+    with file.open("r+", encoding="utf-8") as f:
         print(f"        {file}: ", end="")
         text = VERSION_REGEX.sub(replace_version, f.read())
         # Move the cursor to the start again, to prevent writing at the end
@@ -80,6 +99,40 @@ def bump_lib_multisrc(theme: str, should_bump: bool = True) -> list[Path]:
     if should_bump and target_file.exists():
         bump_version(target_file)
     return matched_files
+
+def effective_version(content: str, base_tree: str | None = None) -> int:
+    version = VERSION_REGEX.search(content)
+    if not version:
+        raise ValueError("Missing version code")
+    result = int(version[2])
+    if theme := THEME_REGEX.search(content):
+        path = f"lib-multisrc/{theme[1]}/build.gradle.kts"
+        if base_tree:
+            theme_content = subprocess.check_output(
+                ["git", "show", f"{base_tree}:{path}"], text=True, encoding="utf-8",
+            )
+        else:
+            theme_content = Path(path).read_text(encoding="utf-8")
+        theme_version = VERSION_REGEX.search(theme_content)
+        if not theme_version:
+            raise ValueError(f"{path}: missing base version code")
+        result += int(theme_version[2])
+    return result
+
+def check_theme_extensions(files: set[Path]):
+    if not (base_tree := version_base_tree()):
+        return
+    for file in files:
+        previous = subprocess.run(
+            ["git", "show", f"{base_tree}:{file.as_posix()}"],
+            capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        if previous.returncode != 0:
+            continue
+        old = effective_version(previous.stdout, base_tree)
+        new = effective_version(file.read_text(encoding="utf-8"))
+        if new <= old:
+            raise ValueError(f"{file}: effective version must increase ({old} -> {new})")
 
 def commit_changes():
     paths = [str(path.resolve()) for path in BUMPED_FILES]
@@ -178,6 +231,9 @@ if __name__ == "__main__":
                 print(f"\n    Bumping single extension: {file_to_bump} (triggered by {project_path_for_bumping})")
                 if should_bump_theme:
                     bump_version(file_to_bump)
+
+        if should_bump_theme:
+            check_theme_extensions(files_to_skip_for_single)
 
     if len(BUMPED_FILES) > 0:
         if sys.argv[1] == "--modify-only":

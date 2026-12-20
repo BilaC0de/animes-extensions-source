@@ -52,6 +52,7 @@ jobs:
         id: set-env
         env:
           HEAD_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
           FULL_REBUILD: ${{ inputs.full_rebuild }}
         run: |
           LATEST_COMMIT_MESSAGE=$(git log -1 --pretty=%B "$HEAD_SHA")
@@ -76,18 +77,23 @@ jobs:
               skip_bump=true
               ;;
           esac
-          is_merge=false
-          if [ "$(git rev-list --parents -n1 "$HEAD_SHA" | wc -w)" -gt 2 ]; then
-            is_merge=true
-          fi
           # A manual full rebuild is an explicit request to build, so it overrides the build skip
           if [ "$FULL_REBUILD" = "true" ]; then
             skip_build=false
           fi
           echo "SKIP_BUMP=$skip_bump" >> $GITHUB_OUTPUT
-          echo "IS_MERGE=$is_merge" >> $GITHUB_OUTPUT
           echo "SKIP_BUILD=$skip_build" >> $GITHUB_OUTPUT
+          if [ -n "$BEFORE_SHA" ]; then
+            if [[ "$BEFORE_SHA" =~ ^0+$ ]]; then
+              BEFORE_SHA=$(git mktree </dev/null)
+            fi
+            git cat-file -e "$BEFORE_SHA^{tree}"
+            echo "VERSION_BASE_REF=$BEFORE_SHA" >> $GITHUB_OUTPUT
+          fi
           echo "Commit $HEAD_SHA -> SKIP_BUMP=$skip_bump SKIP_BUILD=$skip_build"
+
+      - name: Test version bump logic
+        run: python -m unittest discover -s .github/scripts/tests
 
       - name: Find lib changes
         id: modified-libs
@@ -100,12 +106,12 @@ jobs:
 
         # This step is going to commit, but this will not trigger another workflow.
         # If any changes to lib/ caused on dev branch, bump the extensions that uses the modified lib.
-        # On merges, keep versions already increased relative to the first parent.
+        # Keep versions already increased across the entire push.
       - name: Bump extensions that use a modified lib
-        if: steps.modified-libs.outputs.any_changed == 'true' && steps.set-env.outputs.SKIP_BUMP != 'true' && github.repository == 'BilaC0de/animes-extensions-source'
+        if: github.event_name == 'push' && steps.modified-libs.outputs.any_changed == 'true' && steps.set-env.outputs.SKIP_BUMP != 'true' && github.repository == 'BilaC0de/animes-extensions-source'
         env:
           COMMIT_MESSAGE: ${{ steps.set-env.outputs.LATEST_COMMIT_MESSAGE }}
-          CHECK_EXISTING_VERSIONS: ${{ steps.set-env.outputs.IS_MERGE }}
+          VERSION_BASE_REF: ${{ steps.set-env.outputs.VERSION_BASE_REF }}
         run: |
           latest_commit_author=$(git log -1 --pretty=%an)
           git config --local user.name "github-actions[bot]"
