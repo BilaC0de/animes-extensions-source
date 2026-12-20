@@ -3,6 +3,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 import itertools
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -45,6 +46,26 @@ def replace_version(match: re.Match) -> str:
     return f"{match[1]} {version + 1}"
 
 def bump_version(file: Path):
+    if os.getenv("CHECK_EXISTING_VERSIONS") == "true":
+        previous = subprocess.run(
+            ["git", "show", f"HEAD^1:{file.as_posix()}"],
+            capture_output=True, text=True, check=False,
+        )
+        if previous.returncode != 0:
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD^1"],
+                capture_output=True, text=True, check=True,
+            )
+            print(f"        {file}: new file, keeping its version")
+            return
+        old_version = VERSION_REGEX.search(previous.stdout)
+        current_version = VERSION_REGEX.search(file.read_text())
+        if old_version and current_version:
+            if int(current_version[2]) > int(old_version[2]):
+                print(f"        {file}: version already increased")
+                return
+            if int(current_version[2]) < int(old_version[2]):
+                raise ValueError(f"{file}: version decreased compared with the first parent")
     BUMPED_FILES.append(file)
     with file.open("r+") as f:
         print(f"        {file}: ", end="")

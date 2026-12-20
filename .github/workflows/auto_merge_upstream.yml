@@ -1,12 +1,11 @@
 name: Auto Merge Upstream
 
 on:
-  # Monthly
+  # Daily at midnight UTC
   schedule:
     - cron: '0 0 * * *'
   # Manual trigger
   workflow_dispatch:
-    inputs:
 
 permissions:
   contents: write

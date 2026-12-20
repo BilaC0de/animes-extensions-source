@@ -76,15 +76,16 @@ jobs:
               skip_bump=true
               ;;
           esac
-          # Un commit de merge a 2 parents (3 mots dans la sortie : le commit + ses 2 parents)
+          is_merge=false
           if [ "$(git rev-list --parents -n1 "$HEAD_SHA" | wc -w)" -gt 2 ]; then
-            skip_bump=true
+            is_merge=true
           fi
           # A manual full rebuild is an explicit request to build, so it overrides the build skip
           if [ "$FULL_REBUILD" = "true" ]; then
             skip_build=false
           fi
           echo "SKIP_BUMP=$skip_bump" >> $GITHUB_OUTPUT
+          echo "IS_MERGE=$is_merge" >> $GITHUB_OUTPUT
           echo "SKIP_BUILD=$skip_build" >> $GITHUB_OUTPUT
           echo "Commit $HEAD_SHA -> SKIP_BUMP=$skip_bump SKIP_BUILD=$skip_build"
 
@@ -99,12 +100,12 @@ jobs:
 
         # This step is going to commit, but this will not trigger another workflow.
         # If any changes to lib/ caused on dev branch, bump the extensions that uses the modified lib.
-        # If any changes caused by the merge commit, skip this step because versions should already pumped with that merge.
-        # But that should be avoided because our own extensions may not be bumped.
+        # On merges, keep versions already increased relative to the first parent.
       - name: Bump extensions that use a modified lib
         if: steps.modified-libs.outputs.any_changed == 'true' && steps.set-env.outputs.SKIP_BUMP != 'true' && github.repository == 'BilaC0de/animes-extensions-source'
         env:
           COMMIT_MESSAGE: ${{ steps.set-env.outputs.LATEST_COMMIT_MESSAGE }}
+          CHECK_EXISTING_VERSIONS: ${{ steps.set-env.outputs.IS_MERGE }}
         run: |
           latest_commit_author=$(git log -1 --pretty=%an)
           git config --local user.name "github-actions[bot]"

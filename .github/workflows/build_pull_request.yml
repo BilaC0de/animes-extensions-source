@@ -6,6 +6,7 @@ on:
       - '**'
       - '!**.md'
       - '!.github/**'
+      - '.github/scripts/**'
       - '.github/workflows/**'
 
 permissions: {}
@@ -27,6 +28,8 @@ jobs:
       matrix: ${{ steps.generate-matrices.outputs.matrix }}
       delete: ${{ steps.generate-matrices.outputs.delete }}
       skipBump: ${{ steps.set-env.outputs.SKIP_BUMP }}
+      modifiedLibs: ${{ steps.modified-libs.outputs.all_changed_files }}
+      bumpVersions: ${{ steps.modified-libs.outputs.any_changed == 'true' && steps.set-env.outputs.SKIP_BUMP != 'true' }}
       full_rebuild: ${{ steps.generate-matrices.outputs.full_rebuild }}
     steps:
       - name: Checkout PR
@@ -75,30 +78,27 @@ jobs:
           files_separator: " "
           safe_output: false
 
-      # This step is to alert whether a bumping version might occur.
-      - name: Bump extensions that uses a modified lib
+      - name: Bump extensions that use a modified lib
         if: steps.modified-libs.outputs.any_changed == 'true' && steps.set-env.outputs.SKIP_BUMP != 'true'
         env:
-          COMMIT_MESSAGE: ${{ steps.set-env.outputs.LATEST_COMMIT_MESSAGE }}
+          CHECK_EXISTING_VERSIONS: "true"
         run: |
-          latest_commit_author=$(git log -1 --pretty=%an)
-          git config --local user.name "github-actions[bot]"
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
           chmod +x ./.github/scripts/bump-versions.py
-          ./.github/scripts/bump-versions.py "$COMMIT_MESSAGE" ${{ steps.modified-libs.outputs.all_changed_files }}
+          ./.github/scripts/bump-versions.py --modify-only ${{ steps.modified-libs.outputs.all_changed_files }}
           echo "!!! This PR will bumping extensions version that uses a modified lib"
 
       - id: generate-matrices
         name: Generate build matrices
         env:
           SKIP_BUILD: ${{ steps.set-env.outputs.SKIP_BUILD }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$SKIP_BUILD" = "true" ]; then
             echo "Skipping build: emitting empty matrices."
             echo 'matrix={"chunk":[]}' >> $GITHUB_OUTPUT
             echo 'delete=[]' >> $GITHUB_OUTPUT
           else
-            python ./.github/scripts/generate-build-matrices.py origin/dev ${{ secrets.SIGNING_KEY != '' && 'Release' || 'Debug' }}
+            python ./.github/scripts/generate-build-matrices.py "$BASE_SHA" ${{ secrets.SIGNING_KEY != '' && 'Release' || 'Debug' }}
           fi
 
   build:
@@ -113,6 +113,7 @@ jobs:
       - name: Checkout PR
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Java
@@ -120,6 +121,15 @@ jobs:
         with:
           java-version: 25
           distribution: temurin
+
+      - name: Apply the version changes from prepare
+        if: needs.prepare.outputs.bumpVersions == 'true'
+        env:
+          MODIFIED_LIBS: ${{ needs.prepare.outputs.modifiedLibs }}
+          CHECK_EXISTING_VERSIONS: "true"
+        run: |
+          read -r -a files <<< "$MODIFIED_LIBS"
+          python ./.github/scripts/bump-versions.py --modify-only "${files[@]}"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
