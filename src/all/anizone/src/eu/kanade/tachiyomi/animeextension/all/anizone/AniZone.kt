@@ -16,13 +16,14 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.annotation.Source
 import keiyoushi.network.rateLimit
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -35,6 +36,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup.parseBodyFragment
@@ -45,14 +47,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 @Source
 abstract class AniZone :
-    AnimeHttpSource(),
+    AniSource(),
     ConfigurableAnimeSource {
 
     override val supportsLatest = true
 
-    override val client = network.client.newBuilder()
-        .rateLimit(3)
-        .build()
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(3)
 
     private val preferences by getPreferencesLazy()
 
@@ -250,7 +250,7 @@ abstract class AniZone :
 
     // =========================== Anime Details ============================
 
-    override fun animeDetailsParse(response: Response): SAnime {
+    private fun detailsParse(response: Response): SAnime {
         val document = response.asJsoup()
 
         return SAnime.create().apply {
@@ -289,12 +289,29 @@ abstract class AniZone :
 
     // ============================== Episodes ==============================
 
-    override fun seasonListParse(response: Response) = throw UnsupportedOperationException()
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate {
+        val details = if (fetchDetails) {
+            client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess()
+                .use(::detailsParse)
+                .apply { url = anime.url }
+        } else {
+            anime
+        }
 
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
-        snapShots[EPISODE_SNAPSHOT_KEY] = ""
-        val response = client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess()
-        return parseEpisodeList(response)
+        val episodeList = if (fetchEpisodes) {
+            snapShots[EPISODE_SNAPSHOT_KEY] = ""
+            client.newCall(GET(baseUrl + anime.url, headers)).awaitSuccess()
+                .use(::parseEpisodeList)
+        } else {
+            episodes
+        }
+
+        return SAnimeUpdate(details, episodeList)
     }
 
     private fun parseEpisodeList(response: Response): List<SEpisode> {
@@ -476,7 +493,7 @@ abstract class AniZone :
         }.getOrNull()
     }
 
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val urlPath = episode.url
         val request = GET("$baseUrl$urlPath", headers)
 
@@ -509,7 +526,7 @@ abstract class AniZone :
         }
     }
 
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val parts = hoster.internalData.split("###")
         val urlPath = parts.getOrNull(0) ?: return emptyList()
         val videoId = parts.getOrNull(1) ?: "0"
@@ -997,14 +1014,6 @@ abstract class AniZone :
     private val SharedPreferences.preferredTitleLang
         get() = getString(PREF_TITLE_LANG_KEY, PREF_TITLE_LANG_DEFAULT)!!
 
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
-    override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
-    override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request = throw UnsupportedOperationException()
-    override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
     companion object {
         private val HEX_ESCAPE = Regex("""\\x([0-9a-fA-F]{2})""")
         private val INVALID_BACKSLASH = Regex("""\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})""")

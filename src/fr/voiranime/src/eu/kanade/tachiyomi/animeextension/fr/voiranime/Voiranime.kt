@@ -13,9 +13,11 @@ import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.annotation.Source
+import keiyoushi.source.AniSource
+import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.get
 import keiyoushi.utils.parseAs
@@ -38,9 +40,22 @@ import java.util.Calendar
 import java.util.Locale
 
 @Source
-abstract class Voiranime : AnimeHttpSource() {
+abstract class Voiranime : AniSource() {
 
     override val supportsLatest = true
+    override suspend fun getPopularAnime(page: Int): AnimesPage = client.newCall(voirPopularAnimeRequest(page)).awaitSuccess().use(::voirPopularAnimeParse)
+
+    override suspend fun getLatestUpdates(page: Int): AnimesPage = client.newCall(voirLatestUpdatesRequest(page)).awaitSuccess().use(::voirLatestUpdatesParse)
+
+    override suspend fun fetchAnimeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeUpdate = SAnimeUpdate(
+        if (fetchDetails) fetchDetailsPage(anime) else anime,
+        if (fetchEpisodes) fetchEpisodesPage(anime) else episodes,
+    )
 
     override fun headersBuilder(): Headers.Builder = super.headersBuilder().add("Referer", "$baseUrl/")
 
@@ -62,19 +77,19 @@ abstract class Voiranime : AnimeHttpSource() {
 
     // ============================== Popular ===============================
     // Page "Recherche AV" triée par popularité (m_orderby=trending).
-    override fun popularAnimeRequest(page: Int): Request = GET(searchListingUrl(page, "trending"), headers)
+    private fun voirPopularAnimeRequest(page: Int): Request = GET(searchListingUrl(page, "trending"), headers)
 
-    override fun popularAnimeParse(response: Response): AnimesPage = parseSearchListing(response)
+    private fun voirPopularAnimeParse(response: Response): AnimesPage = parseSearchListing(response)
 
     // =============================== Latest ===============================
     // Page d'accueil ("EN COURS") : animes ayant reçu un épisode récemment.
     // Pagination en `/page/{n}/`.
-    override fun latestUpdatesRequest(page: Int): Request {
+    private fun voirLatestUpdatesRequest(page: Int): Request {
         val url = if (page > 1) "$baseUrl/page/$page/" else "$baseUrl/"
         return GET(url, headers)
     }
 
-    override fun latestUpdatesParse(response: Response): AnimesPage {
+    private fun voirLatestUpdatesParse(response: Response): AnimesPage {
         val document = response.useAsJsoup()
         val animes = document.select("div.page-item-detail").mapNotNull(::latestAnimeFromElement)
         val hasNextPage = document.selectFirst(NEXT_PAGE_SELECTOR) != null
@@ -92,7 +107,7 @@ abstract class Voiranime : AnimeHttpSource() {
 
     // =============================== Search ===============================
     // Page "Recherche AV" (formulaire simple + formulaire avancé, voir Filters.kt).
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+    private fun voirSearchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
         val filterList = filters.ifEmpty { Filters.FILTER_LIST }
         val pagePath = if (page > 1) "page/$page/" else ""
 
@@ -142,7 +157,7 @@ abstract class Voiranime : AnimeHttpSource() {
         return GET(url, headers)
     }
 
-    override fun searchAnimeParse(response: Response): AnimesPage = parseSearchListing(response)
+    private fun voirSearchAnimeParse(response: Response): AnimesPage = parseSearchListing(response)
 
     override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         // Deeplink : l'app envoie l'URL complète ouverte comme requête.
@@ -155,7 +170,7 @@ abstract class Voiranime : AnimeHttpSource() {
                 return AnimesPage(listOf(getAnimeDetails(anime)), false)
             }
         }
-        return super.getSearchAnime(page, query, filters)
+        return client.newCall(voirSearchAnimeRequest(page, query, filters)).awaitSuccess().use(::voirSearchAnimeParse)
     }
 
     override fun getFilterList(): AnimeFilterList = Filters.FILTER_LIST
@@ -164,12 +179,10 @@ abstract class Voiranime : AnimeHttpSource() {
     // Champs regroupés dans des blocs `.post-content_item` (label en `.summary-heading`,
     // valeur en `.summary-content`). Studios/Author/Artist ne sont pas toujours présents :
     // accès sûrs uniquement.
-    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+    private suspend fun fetchDetailsPage(anime: SAnime): SAnime {
         val document = client.get("$baseUrl${anime.url}", headers).useAsJsoup()
         return detailsFromDocument(document, anime.url)
     }
-
-    override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
 
     private fun detailsFromDocument(document: Document, animeUrl: String): SAnime = SAnime.create().apply {
         url = animeUrl
@@ -206,7 +219,7 @@ abstract class Voiranime : AnimeHttpSource() {
     // La liste HTML statique n'est qu'un aperçu pour les séries très longues : on utilise
     // systématiquement l'endpoint ajax Madara (header X-Requested-With obligatoire), qui renvoie
     // des `li.wp-manga-chapter`. La liste est déjà triée du plus récent au plus ancien.
-    override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+    private suspend fun fetchEpisodesPage(anime: SAnime): List<SEpisode> {
         val ajaxHeaders = headersBuilder()
             .add("X-Requested-With", "XMLHttpRequest")
             .build()
@@ -218,10 +231,6 @@ abstract class Voiranime : AnimeHttpSource() {
         val document = client.post(chaptersUrl.toString(), ajaxHeaders).useAsJsoup()
         return document.select("li.wp-manga-chapter").map(::episodeFromElement)
     }
-
-    override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
-
-    override fun seasonListParse(response: Response): List<SAnime> = throw UnsupportedOperationException()
 
     // Motif du site : "{préfixe} - {nom épisode} - {numéro}". Les entrées qui ne suivent pas ce
     // motif (films, épisodes uniques) gardent leur texte brut.
@@ -294,7 +303,7 @@ abstract class Voiranime : AnimeHttpSource() {
     //    qui contient l'iframe, résolue seulement au moment de lancer le hoster) ;
     // 2. à défaut, la variable JS `thisChapterSources` (Map<nom du lecteur, HTML de l'iframe>),
     //    qui embarque directement l'URL de l'iframe.
-    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+    override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val pageUrl = episode.url.resolvePageUrl()?.toString() ?: return emptyList()
         val document = client.get(pageUrl, headers).useAsJsoup()
 
@@ -319,8 +328,6 @@ abstract class Voiranime : AnimeHttpSource() {
         }.distinctBy { it.internalData }
     }
 
-    override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
-
     // ========================= Video Extraction ===========================
     // Dispatch par lecteur plutôt qu'un appel générique WebView, pour la fiabilité et la vitesse :
     // - myTV : marque blanche VidMoly (domaine rotatif) ; routé sur le LABEL, pas sur le domaine.
@@ -329,7 +336,7 @@ abstract class Voiranime : AnimeHttpSource() {
     //   seul ce hoster est vide.
     // - FHD1 (my.mail.ru) : très rarement fonctionnel, exclu.
     // - Tout autre lecteur retombe sur UniversalExtractor (WebView + sniffing réseau).
-    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+    override suspend fun fetchVideoList(hoster: Hoster): List<Video> {
         val data = hoster.internalData
         val label = hoster.hosterName
 
