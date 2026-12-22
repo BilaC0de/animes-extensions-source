@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "Zonaleros"
-    versionCode = 23
+    versionCode = 28
     contentWarning = ContentWarning.SAFE
     libVersion = "16"
 
